@@ -54,28 +54,24 @@ Point getLookaheadPoint(const Point& P0, const Point& P1, const Point& P2, const
 }
 
 
-// --- NEW HELPER FUNCTION: Iteratively finds the closest point on the curve ---
+// Finds the t-value (0.0 to 1.0) of the point on the curve closest to currentPos.
 double getProjectionT(const Point& P0, const Point& P1, const Point& P2, const Point& P3, 
-                      const Position& currentPos, double t_start, double t_step) {
+                      const Position& currentPos, double t_start) {
     
-    // Store the best (closest) t value found so far
+    // Set a search resolution for accuracy vs. speed
+    const double SEARCH_RESOLUTION = 0.005; 
+    
     double best_t = t_start;
-    // Initialize the minimum distance to a very large number
     double minDistSq = INFINITY; 
     
-    // Set a search resolution (t_step)
-    const double SEARCH_RESOLUTION = 0.005; 
-
-    // Iterate across the entire segment (or start just before t_traversed)
+    // Iterate across the segment from the rough starting point (t_start)
     for (double t = t_start; t <= 1.0; t += SEARCH_RESOLUTION) {
         
-        // Get the point on the curve for this t value
         Point pathPoint = cubicBezier(P0, P1, P2, P3, t);
         
-        // Calculate the squared distance (avoids costly sqrt calculation)
+        // Use squared distance to avoid sqrt calculation, which is slow
         double distSq = pow(currentPos.x - pathPoint.x, 2) + pow(currentPos.y - pathPoint.y, 2);
         
-        // Check if this is the new closest point
         if (distSq < minDistSq) {
             minDistSq = distSq;
             best_t = t;
@@ -201,76 +197,86 @@ void moveToBezier(Point P0, Point P1, Point P2, Point P3, vex::directionType dir
     Right.stop(hold);
 }
 
-void PPToBezier(Point P0, Point P1, Point P2, Point P3, double frequency) {
+void PPToBezier(Point P0, Point P1, Point P2, Point P3, double frequency, vex::directionType direction) {
     
-    // --- CONFIGURATION ---
-    const double LOOKAHEAD_DISTANCE = 15.0; 
-    const double BASE_SPEED = 60.0; 
-    const double END_TOLERANCE = 1.0; 
-    const double VELOCITY_KP = 1.5; 
-    const double STEERING_KP = 2.5;
-
+   // --- CONFIGURATION ---
+    const double LOOKAHEAD_DISTANCE = 15.0; //  Crucial parameter: tune this (10-25 inches) for smoothness vs. accuracy.
+    const double BASE_SPEED = 60.0;         // Max speed percentage
+    const double END_TOLERANCE = 1.0;       // Final stopping tolerance (inches)
+    const double VELOCITY_KP = 1.5;         // P-gain for slowing down near P3
+    const double STEERING_KP = 2.5;         // Conversion factor from Curvature to Motor Differential
+    
     // --- STATE VARIABLES ---
-    // t_traversed now holds the t-value of the projected point
     double t_traversed = 0; 
+    
+    // Factor for direction: 1.0 for forward, -1.0 for reverse
+    const double direction_factor = (direction == reverse) ? -1.0 : 1.0; 
 
     while (true) {
         Position currentPos = GetCurrentPosition();
         
         // 1. **ROBUST TRACKING VIA PROJECTION**
-        // Find the t-value of the point closest to the robot on the path.
-        // We start the search slightly behind the current t_traversed for safety.
+        // Find the t-value of the point closest to the robot. Start search slightly behind current t.
         double t_search_start = fmax(0.0, t_traversed - 0.05); 
-        t_traversed = getProjectionT(P0, P1, P2, P3, currentPos, t_search_start, frequency);
+        t_traversed = getProjectionT(P0, P1, P2, P3, currentPos, t_search_start);
 
         // 2. Find the Lookahead Point (PL)
-        // The Lookahead Point is the point on the path that is L_d distance 
-        // past the projected point (t_traversed).
-        
-        // Simple search for PL: Start at t_traversed and advance until distance > L_d
-        Point PL = P3; // Default to P3 if no better point is found
+        // Search along the curve starting from t_traversed until we find a point L_d distance away.
+        Point PL = P3; // Default to P3 if no better point is found (e.g., at the very end)
         double lookahead_t = t_traversed;
         
+        // Step along the curve using the path's 'frequency' increment
         while (lookahead_t <= 1.0) {
             Point pathPoint = cubicBezier(P0, P1, P2, P3, lookahead_t);
             if (Distance(currentPos, pathPoint) >= LOOKAHEAD_DISTANCE) {
                 PL = pathPoint;
                 break;
             }
-            lookahead_t += frequency; // Use the path's frequency for stepping
+            lookahead_t += frequency; 
         }
         
-        // If we reached the end of the segment and the lookahead point is PL, 
-        // the robot will aim for P3, ensuring it drives right to the end.
-
-        // 3. Calculate Curvature (Kappa) and Steering
+        // 3. Calculate Curvature (Kappa) and Steering Angle
         
         // Angle between the robot's current heading and the vector to PL
         double targetAngle = HeadingToPoint(PL.x, PL.y);
         double alpha = targetAngle - currentPos.heading;
+
+        // Normalize angle difference (-180 to 180)
         if (alpha > 180) alpha -= 360; 
         else if (alpha < -180) alpha += 360; 
 
+        // Pure Pursuit Curvature Formula (alpha must be in radians)
         double alpha_rad = alpha * M_PI / 180.0; 
         double curvature = (2.0 * sin(alpha_rad)) / LOOKAHEAD_DISTANCE;
         
+        // Steering Correction: Proportional to curvature
         double output_steer = curvature * STEERING_KP; 
 
-        // 4. Velocity Control (P-controller for distance to P3)
+        // 4. Velocity Control and Direction Application
+        
+        // P-controller to slow down near P3
         double distToP3 = DistanceToPoint(P3.x, P3.y);
-        double driveSpeed = fmax(fmin(distToP3 * VELOCITY_KP, BASE_SPEED), 10.0);
+        double driveSpeedMagnitude = fmax(fmin(distToP3 * VELOCITY_KP, BASE_SPEED), 10.0);
+        
+        // Apply the direction factor to the base speed
+        double baseSpeed = driveSpeedMagnitude * direction_factor; 
 
-        // 5. Apply Motor Power
-        double leftSpeed = driveSpeed * (1.0 - output_steer);
-        double rightSpeed = driveSpeed * (1.0 + output_steer);
+        // If reversing, the steering effect must be inverted.
+        double steeringCorrection = output_steer * direction_factor; 
 
-        // Clamp speeds
-        // ... (clamping logic remains the same) ...
+        // 5. Apply Motor Power (Motor Mixing)
+        double leftSpeed = baseSpeed - steeringCorrection;
+        double rightSpeed = baseSpeed + steeringCorrection;
+
+        // Clamp speeds between -100 and 100
+        leftSpeed = fmax(fmin(leftSpeed, 100), -100);
+        rightSpeed = fmax(fmin(rightSpeed, 100), -100);
 
         Left.spin(forward, leftSpeed, pct);
         Right.spin(forward, rightSpeed, pct);
 
-        // 6. Break Condition: Use the projected t_traversed and final distance to P3
+        // 6. Break Condition
+        // Use the projected t_traversed and final distance to P3
         if (t_traversed >= 1.0 && fabs(distToP3) <= END_TOLERANCE) {
             break;
         }
@@ -278,6 +284,7 @@ void PPToBezier(Point P0, Point P1, Point P2, Point P3, double frequency) {
         vex::task::sleep(20);
     }
 
+    // Stop motors
     Left.stop(hold);
     Right.stop(hold);
 }
